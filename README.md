@@ -1,65 +1,35 @@
-## Move Zoom Recording
+# Upload Zoom podcast recordings to S3
 
-A simple script that automatically moves Zoom podcast recordings
-to a Dropbox folder. It finds the most recent recording in
-`~/Documents/zoom`, extracts the guest name from the audio files,
-and moves the audio to `~/Dropbox/podcast/<date>-<guest>`.
+The hourly Windows task `zoom-move-recording` runs `run.vbs`. It copies one
+completed DataTalks.Club podcast recording per run. Each recording keeps its
+original Zoom folder name and directory structure under the configured S3
+prefix. The recording stays on the computer.
 
-Folders that have already been processed or that are too small
-(under 90 MB) are skipped.
+## Setup
 
-Windows only. For Linux/macOS you'll need to replace the Windows
-message box calls.
+Install Python 3 and AWS CLI v2 on Windows. Configure the task's Windows
+account with AWS credentials that can list and upload to the designated prefix.
 
-### Clone the repo
+Create `%LOCALAPPDATA%\ZoomPodcastUpload\config.json`:
 
-```bash
-git clone git@github.com:alexeygrigorev/zoom-recording-mover.git
+```json
+{
+  "destination": "s3://example-private-recordings-bucket/recordings",
+  "recordings_from": "2026-01-01",
+  "profile": "podcast-recording-uploader"
+}
 ```
 
-### Configure
+Set `recordings_from` to the first date to include during cutover. The optional
+`profile` selects a named AWS profile. The optional `zoom_dir` overrides the
+default `%USERPROFILE%\Documents\Zoom`.
 
-Edit `run.py` to set the source and destination paths:
+Use `python run.py --dry-run` to preview the next upload. Add `--all` to include
+all eligible folders in one run. Zoom folders with unconverted or recently
+modified files are deferred. Existing recordings marked `processed` by the
+previous uploader are skipped. A successful upload writes the local marker
+`.zoom-s3-uploaded` so the scheduled job can skip that folder on subsequent runs.
 
-* `zoom_videos` - where Zoom saves recordings (default: `~/Documents/zoom`)
-* `dropbox_dest` - where to move audio files (default: `~/Dropbox/podcast`)
-
-### Schedule it
-
-From the repo directory, schedule it to run hourly using `run.vbs`
-(a wrapper that runs `run.bat` without showing a terminal window):
-
-```batch
-schtasks /create ^
-    /tn zoom-move-recording ^
-    /sc hourly ^
-    /st 00:05 ^
-    /tr "%CD%\run.vbs"
-```
-
-Or run it daily at a specific time:
-
-```batch
-schtasks /create ^
-    /tn zoom-move-recording ^
-    /sc daily ^
-    /st 09:30 ^
-    /tr "%CD%\run.vbs"
-```
-
-To delete the scheduled task:
-
-```batch
-schtasks /delete /tn zoom-move-recording /f
-```
-
-To check if it's scheduled:
-
-```batch
-schtasks /query /tn zoom-move-recording
-```
-
-### Tips
-
-* If you use `run.bat` directly instead of `run.vbs`, a terminal window
-  will briefly appear each time the task runs. Use `run.vbs` to avoid this.
+The task returns the uploader's exit code. Its log is
+`%LOCALAPPDATA%\ZoomPodcastUpload\upload.log`. The bucket lifecycle moves eligible
+objects to S3 Standard-IA after 30 days and expires objects after 60 days.

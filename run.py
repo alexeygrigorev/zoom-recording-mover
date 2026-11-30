@@ -1,98 +1,118 @@
-#!/usr/bin/env python
-# coding: utf-8
+#!/usr/bin/env python3
+"""Copy completed local Zoom podcast recordings to S3."""
 
-import ctypes
-
-from datetime import datetime
+import argparse
+from datetime import date
+import json
+import os
 from pathlib import Path
-
-home = Path.home()
-
-zoom_videos = home / 'Documents' / 'zoom'
-dropbox_dest = home / 'Dropbox' / 'podcast'
-
-
-def mbox(title, text, style):
-    return ctypes.windll.user32.MessageBoxW(0, text, title, style)
+import re
+import shutil
+import subprocess
+import time
 
 
-def mbox_ok_cancel(title, text):
-    resp = mbox(title, text, 1)
-    if resp == 1:
-        return 'ok'
-    return 'cancel'
+APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ZoomPodcastUpload"
+ZOOM_DIR = Path.home() / "Documents" / "Zoom"
+UPLOADED = ".zoom-s3-uploaded"
+PODCAST = re.compile(r"\bdatatalks\s*\.?\s*club\s+podcast\b", re.IGNORECASE)
+MEDIA_SUFFIXES = {".m4a", ".mp4"}
+INCOMPLETE_SUFFIXES = {".tmp", ".zoom", ".partial"}
+SETTLE_SECONDS = 120
 
 
-def file_exists(file):
-    try:
-        file.stat()
-        return True
-    except:
+def recording_files(folder):
+    """Return the current file snapshot, or None while Zoom is converting."""
+    files = {}
+    for path in folder.rglob("*"):
+        if path.is_symlink() or path.suffix.lower() in INCOMPLETE_SUFFIXES:
+            return None
+        if path.is_file():
+            stat = path.stat()
+            files[path.relative_to(folder)] = (stat.st_size, stat.st_mtime_ns)
+
+    if not any(
+        path.suffix.lower() in MEDIA_SUFFIXES and len(path.parts) == 1 and size > 0
+        for path, (size, _) in files.items()
+    ):
+        return None
+
+    newest = max(mtime_ns for _, mtime_ns in files.values())
+    if time.time_ns() - newest < SETTLE_SECONDS * 1_000_000_000:
+        return None
+    return files
+
+
+def upload(aws, folder, destination, profile, dry_run):
+    before = recording_files(folder)
+    if before is None:
+        print(f"Waiting for completed Zoom files in {folder.name}", flush=True)
         return False
 
-
-def folder_size(folder):
-    size = sum(f.stat().st_size for f in folder.iterdir())
-    size_mb = size / (1024 * 1024)
-    return size_mb
-
-
-def should_be_processed(last_folder):
-    if file_exists(last_folder / 'processed'):
-        print(f'folder "{last_folder.name}" already processed')
-        return False
-
-    audio = last_folder / 'Audio Record'
-
-    if not file_exists(audio):
-        print(f'folder "{last_folder.name}" contains no audio')
-        return False
-
-    size_mb = folder_size(audio)
-    if size_mb <= 90:
-        print(f'folder "{last_folder.name}" size too small: {size_mb:.2f} mb')
-
+    target = f"{destination}/{folder.name}/"
+    command = [aws]
+    if profile:
+        command += ["--profile", profile]
+    command += [
+        "s3", "sync", str(folder), target, "--no-follow-symlinks",
+        "--exclude", UPLOADED, "--exclude", "processed", "--no-progress",
+    ]
+    if dry_run:
+        command.append("--dryrun")
+    print(f"{'Checking' if dry_run else 'Uploading'} {folder.name}", flush=True)
+    subprocess.run(command, check=True)
+    if not dry_run:
+        if recording_files(folder) != before:
+            raise RuntimeError(f"Zoom files changed during upload: {folder.name}")
+        (folder / UPLOADED).write_text(f"{target}\n", encoding="utf-8")
     return True
 
 
-def get_guest_name(audio_records):
-    names = []
-
-    for r in audio_records.iterdir():
-        speaker_name = r.name[len('audio'):-len('21994097274.m4a')]
-        names.append(speaker_name)
-
-    names.remove('AlexeyGrigorev')
-    guest_name = names[0]
-    return guest_name
+def settings(path):
+    with path.open(encoding="utf-8-sig") as stream:
+        config = json.load(stream)
+    destination = config["destination"].rstrip("/")
+    if not destination.startswith("s3://") or not destination[5:]:
+        raise ValueError("destination must be an S3 URI")
+    return (
+        destination,
+        config.get("profile"),
+        date.fromisoformat(config["recordings_from"]),
+        Path(config.get("zoom_dir", ZOOM_DIR)).expanduser(),
+    )
 
 
 def main():
-    last_folder = sorted(zoom_videos.iterdir(), key=lambda f: -f.stat().st_ctime)[0]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=APP_DIR / "config.json")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--all", action="store_true", help="Process all pending folders")
+    args = parser.parse_args()
 
-    if not should_be_processed(last_folder):
-        return
+    destination, profile, recordings_from, zoom_dir = settings(args.config)
+    aws = shutil.which("aws")
+    if not aws:
+        raise RuntimeError("AWS CLI was not found on PATH")
 
-    audio_records = last_folder / 'Audio Record'
+    folders = sorted(
+        (folder for folder in zoom_dir.iterdir() if folder.is_dir()),
+        key=lambda folder: folder.name,
+        reverse=True,
+    )
+    for folder in folders:
+        if folder.is_symlink() or not PODCAST.search(folder.name):
+            continue
+        try:
+            recorded_on = date.fromisoformat(folder.name[:10])
+        except ValueError:
+            continue
+        if recorded_on < recordings_from:
+            continue
+        if (folder / UPLOADED).exists() or (folder / "processed").exists():
+            continue
+        if upload(aws, folder, destination, profile, args.dry_run) and not args.all:
+            return
 
-    dt = datetime.fromtimestamp(last_folder.stat().st_ctime)
-    prefix = dt.strftime('%Y-%m-%d')
-    guest_name = get_guest_name(audio_records)
 
-    target_folder_name = f'{prefix}-{guest_name}'
-    target_folder = dropbox_dest / target_folder_name
-
-    #response = mbox_ok_cancel(
-    #    title='Moving zoom recording',
-    #    text=f'Moving "{last_folder.name}" to "{target_folder}". Proceed?'
-    #)
-
-    #if response != "ok":
-    #    return
-
-    audio_records.rename(target_folder)
-    (last_folder / 'processed').touch()
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
