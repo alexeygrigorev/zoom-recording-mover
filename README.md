@@ -33,3 +33,25 @@ previous uploader are skipped. A successful upload writes the local marker
 The task returns the uploader's exit code. Its log is
 `%LOCALAPPDATA%\ZoomPodcastUpload\upload.log`. The bucket lifecycle moves eligible
 objects to S3 Standard-IA after 30 days and expires objects after 60 days.
+
+## Recordings made in a reused Zoom room
+
+If a podcast was recorded under a different Zoom title, verify the exact local
+Zoom folder against the episode with the recording operator or independent
+evidence from the actual recording. A scheduled time, room ID or topic can be
+shared by unrelated calls. Leave the folder alone if its identity is ambiguous.
+
+From the uploader checkout on Windows, with the uploader's usual AWS access and
+your existing DataOps CLI sign-in, preview the one verified folder:
+
+```bat
+python run.py --dry-run --confirmed-recording "<DataOps podcast Card UUID>" "<exact Zoom folder name>"
+```
+
+After confirming the source and destination in the preview, run the same command
+without `--dry-run`. Pass the original directory name as it appears directly
+under the configured Zoom directory. The uploader checks the linked episode and
+event in DataOps again on each invocation. It requires an active Card, a recorded
+or later episode, and a confirmed recording event. The configured cutoff, file
+settling checks and processed markers still apply. The hourly task continues
+using the standard podcast title.

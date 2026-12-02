@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import time
+from uuid import UUID
 
 
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ZoomPodcastUpload"
@@ -82,12 +83,54 @@ def settings(path):
     )
 
 
+def confirm_podcast(card_id):
+    """Check current eligibility for an operator-verified folder association."""
+    dataops = shutil.which("dataops")
+    if not dataops:
+        raise SystemExit("DataOps CLI was not found on PATH")
+    try:
+        result = subprocess.run(
+            [dataops, "event", "show", card_id, "--json"],
+            check=True, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        record = json.loads(result.stdout)
+        card, episode, event = (record[key] for key in ("card", "episode", "event"))
+        eligible = (
+            card["id"] == episode["cardId"] == event["cardId"] == card_id
+            and card["status"] == "active"
+            and bool(event["id"])
+            and episode["recordingHoldId"] == event["id"]
+            and episode["status"] in {"recorded", "edited", "scheduled", "published"}
+            and episode["recordingEventStatus"] == "approved"
+            and event["status"] == "confirmed"
+            and event["lifecycleStatus"] == "confirmed"
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        raise SystemExit("Could not verify the podcast in DataOps") from None
+    if not eligible:
+        raise SystemExit("DataOps does not confirm an eligible recorded podcast for this Card")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=APP_DIR / "config.json")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--all", action="store_true", help="Process all pending folders")
+    parser.add_argument(
+        "--confirmed-recording", nargs=2, metavar=("CARD_ID", "EXACT_FOLDER"),
+        help="Process only the exact Zoom folder independently verified for this DataOps Card",
+    )
     args = parser.parse_args()
+
+    card_id = folder_name = None
+    if args.confirmed_recording:
+        if args.all:
+            parser.error("--confirmed-recording cannot be combined with --all")
+        card_id, folder_name = args.confirmed_recording
+        try:
+            card_id = str(UUID(card_id))
+        except ValueError:
+            parser.error("--confirmed-recording requires a DataOps Card UUID")
 
     destination, profile, recordings_from, zoom_dir = settings(args.config)
     aws = shutil.which("aws")
@@ -100,7 +143,12 @@ def main():
         reverse=True,
     )
     for folder in folders:
-        if folder.is_symlink() or not PODCAST.search(folder.name):
+        if folder.is_symlink():
+            continue
+        if folder_name is not None:
+            if folder.name != folder_name:
+                continue
+        elif not PODCAST.search(folder.name):
             continue
         try:
             recorded_on = date.fromisoformat(folder.name[:10])
@@ -110,8 +158,14 @@ def main():
             continue
         if (folder / UPLOADED).exists() or (folder / "processed").exists():
             continue
+        if card_id is not None:
+            confirm_podcast(card_id)
         if upload(aws, folder, destination, profile, args.dry_run) and not args.all:
             return
+        if card_id is not None:
+            raise SystemExit("The confirmed Zoom folder is still waiting for completed files")
+    if card_id is not None:
+        raise SystemExit("No pending Zoom folder matched the exact name and configured cutoff")
 
 
 if __name__ == "__main__":

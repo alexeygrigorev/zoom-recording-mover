@@ -22,6 +22,18 @@ class UploadTest(unittest.TestCase):
         (self.folder / "Audio Record").mkdir()
         self.write(self.folder / "Audio Record" / "guest.m4a")
         self.destination = "s3://private-test-bucket/recordings"
+        self.card_id = "11111111-2222-4333-8444-555555555555"
+        self.confirmed_event = {
+            "card": {"id": self.card_id, "status": "active"},
+            "episode": {
+                "cardId": self.card_id, "status": "recorded",
+                "recordingEventStatus": "approved", "recordingHoldId": "hold",
+            },
+            "event": {
+                "id": "hold", "cardId": self.card_id,
+                "status": "confirmed", "lifecycleStatus": "confirmed",
+            },
+        }
 
     def write(self, path):
         path.write_bytes(b"fixture")
@@ -67,19 +79,123 @@ class UploadTest(unittest.TestCase):
         (self.root / "2026-11-30 14.00.00 Private Meeting").mkdir()
         next_recording = self.root / "2026-12-01 14.00.00 Guest at DataTalks.Club Podcast"
         next_recording.mkdir()
+        config = self.write_config()
+        with (
+            patch.object(sys, "argv", ["run.py", "--config", str(config), "--all"]),
+            patch("run.shutil.which", return_value="aws") as which,
+            patch("run.upload", return_value=True) as upload,
+        ):
+            run.main()
+        which.assert_called_once_with("aws")
+        upload.assert_called_once_with("aws", next_recording, self.destination, None, False)
+
+    def write_config(self):
         config = self.root / "config.json"
         config.write_text(json.dumps({
             "destination": self.destination,
             "recordings_from": "2026-11-30",
             "zoom_dir": str(self.root),
         }), encoding="utf-8")
+        return config
+
+    def reused_room(self, prefix="2026-12-01 10.00.00"):
+        folder = self.root / f"{prefix} Reused Training Room"
+        folder.mkdir()
+        self.write(folder / "video.mp4")
+        (folder / "Audio Record").mkdir()
+        self.write(folder / "Audio Record" / "guest.m4a")
+        return folder
+
+    def run_uploader(self, command, *args):
+        def fake_cli(argv, **kwargs):
+            if argv[0] == "dataops":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps(self.confirmed_event),
+                )
+            return subprocess.CompletedProcess(argv, 0)
+
+        command.side_effect = fake_cli
         with (
-            patch.object(sys, "argv", ["run.py", "--config", str(config), "--all"]),
-            patch("run.shutil.which", return_value="aws"),
-            patch("run.upload", return_value=True) as upload,
+            patch.object(sys, "argv", ["run.py", "--config", str(self.write_config()), *args]),
+            patch("run.shutil.which", side_effect=lambda name: name),
         ):
             run.main()
-        upload.assert_called_once_with("aws", next_recording, self.destination, None, False)
+
+    def test_exact_handoff_uploads_only_verified_full_folder(self):
+        verified = self.reused_room()
+        unrelated = self.reused_room("2026-12-01 10.00.01")
+        with patch("run.subprocess.run") as command:
+            self.run_uploader(command, "--confirmed-recording", self.card_id, verified.name)
+        lookup, sync = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(lookup, ["dataops", "event", "show", self.card_id, "--json"])
+        target = f"{self.destination}/{verified.name}/"
+        self.assertEqual(sync[1:5], ["s3", "sync", str(verified), target])
+        self.assertTrue((verified / "Audio Record" / "guest.m4a").exists())
+        self.assertEqual((verified / run.UPLOADED).read_text().strip(), target)
+        self.assertFalse((unrelated / run.UPLOADED).exists())
+        self.assertFalse((self.folder / run.UPLOADED).exists())
+
+    def test_same_room_and_time_without_exact_handoff_stay_untouched(self):
+        self.reused_room()
+        self.reused_room("2026-12-01 10.00.01")
+        with patch("run.subprocess.run") as command:
+            with self.assertRaisesRegex(SystemExit, "No pending Zoom folder"):
+                self.run_uploader(
+                    command, "--confirmed-recording", self.card_id,
+                    "2026-12-01 10.00.00 Reused",
+                )
+            command.assert_not_called()
+            self.run_uploader(command, "--all")
+        self.assertEqual(command.call_count, 1)
+        self.assertEqual(command.call_args.args[0][3], str(self.folder))
+
+    def test_handoff_rejects_withdrawn_or_mismatched_dataops_records(self):
+        folder = self.reused_room()
+        for section, key, value in (
+            ("episode", "status", "cancelled"),
+            ("event", "lifecycleStatus", "released"),
+            ("episode", "recordingHoldId", "unrelated-hold"),
+            ("episode", "cardId", "unrelated-card"),
+        ):
+            with self.subTest(section=section, key=key), patch.dict(
+                self.confirmed_event[section], {key: value},
+            ), patch("run.subprocess.run") as command:
+                with self.assertRaisesRegex(SystemExit, "does not confirm"):
+                    self.run_uploader(command, "--confirmed-recording", self.card_id, folder.name)
+                self.assertEqual(command.call_count, 1)
+                self.assertFalse((folder / run.UPLOADED).exists())
+
+    def test_handoff_fails_closed_when_dataops_cannot_supply_a_record(self):
+        folder = self.reused_room()
+        self.confirmed_event = {}
+        with patch("run.subprocess.run") as command:
+            with self.assertRaisesRegex(SystemExit, "Could not verify"):
+                self.run_uploader(command, "--confirmed-recording", self.card_id, folder.name)
+        self.assertEqual(command.call_count, 1)
+        self.assertFalse((folder / run.UPLOADED).exists())
+
+    def test_handoff_respects_cutoff_and_both_processed_markers(self):
+        old = self.reused_room("2026-11-29 10.00.00")
+        for folder, marker in (
+            (old, None),
+            (self.reused_room(), "processed"),
+            (self.reused_room("2026-12-01 11.00.00"), run.UPLOADED),
+        ):
+            with self.subTest(folder=folder.name), patch("run.subprocess.run") as command:
+                if marker:
+                    self.write(folder / marker)
+                with self.assertRaisesRegex(SystemExit, "No pending Zoom folder"):
+                    self.run_uploader(command, "--confirmed-recording", self.card_id, folder.name)
+                command.assert_not_called()
+
+    def test_handoff_defers_unconverted_recording(self):
+        folder = self.reused_room()
+        self.write(folder / "double_click_to_convert_01.zoom")
+        with patch("run.subprocess.run") as command:
+            with self.assertRaisesRegex(SystemExit, "waiting for completed files"):
+                self.run_uploader(command, "--confirmed-recording", self.card_id, folder.name)
+        self.assertEqual(command.call_count, 1)
+        self.assertFalse((folder / run.UPLOADED).exists())
 
 
 if __name__ == "__main__":
